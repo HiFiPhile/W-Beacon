@@ -200,7 +200,7 @@ static bool reply(const snap_t *cfg, const uint8_t *req, const opts_t *o, uint8_
     *p++ = 99; *p++ = 130; *p++ = 83; *p++ = 99;
     p = opt_put(p, OPT_MSGTYPE, &rtype, 1);
     p = opt_put(p, OPT_SERVER_ID, &cfg->server, 4);
-    if (o->cid && o->cid_len <= 64) p = opt_put(p, OPT_CLIENT_ID, o->cid, o->cid_len);
+    if (o->cid) p = opt_put(p, OPT_CLIENT_ID, o->cid, o->cid_len);   /* <= 255 + header fits PKT_MAX */
     if (rtype != DHCPNAK) {
         uint32_t mask = htonl(0xFFFFFF00), bcast = cfg->server | htonl(0xFF);
         p = opt_put(p, OPT_MASK, &mask, 4);
@@ -276,13 +276,15 @@ static void handle(const uint8_t *b, int n)
                 break;
             }
             l = find_mac(mac);
-            if (o.has_req && l && l->ip == o.req_ip) bind = true;
+            if (o.has_req && l && l->ip == o.req_ip && (l->state == L_OFFERED || l->state == L_BOUND)) bind = true;
             else rtype = DHCPNAK;
         } else {
             /* INIT-REBOOT (option 50) or RENEWING/REBINDING (ciaddr) */
             uint32_t want = o.has_req ? o.req_ip : ciaddr;
             if (!want) break;
             if (!same_subnet(want, cfg.server)) { rtype = DHCPNAK; break; }   /* moved to our network */
+            lease_t *cur = find_mac(mac);
+            if (cur && cur->state == L_BOUND && cur->ip != want) { rtype = DHCPNAK; break; }  /* wrong address */
             if (available(want, mac)) {                 /* ours, or free: authoritative re-grant */
                 l = take(want, mac);
                 bind = true;

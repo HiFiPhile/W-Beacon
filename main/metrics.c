@@ -304,6 +304,8 @@ cJSON *metrics_json_iperf(void)
     config_snapshot(&cfg);
     cJSON_AddBoolToObject(o, "enabled", cfg.iperf_en);
     cJSON_AddNumberToObject(o, "port", cfg.iperf_port);
+    if (st.state != IPF_OFF) cJSON_AddNumberToObject(o, "listening_port", st.port);
+    else cJSON_AddNullToObject(o, "listening_port");
     cJSON_AddStringToObject(o, "state", iperf3_state_name(st.state));
     if (st.state >= IPF_SETUP) {
         cJSON_AddStringToObject(o, "peer", st.peer);

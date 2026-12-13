@@ -146,7 +146,8 @@ esp_err_t wifi_ap_init(void)
     base.flags = (esp_netif_flags_t)(base.flags & ~ESP_NETIF_DHCP_SERVER);
     s_netif = esp_netif_create_wifi(WIFI_IF_AP, &base);
     ESP_ERROR_CHECK(esp_wifi_set_default_wifi_ap_handlers());
-    ESP_ERROR_CHECK(wb_dhcps_start(on_lease));
+    if (wb_dhcps_start(on_lease) != ESP_OK)            /* keep booting: the console must stay usable */
+        ESP_LOGE(TAG, "DHCP server failed to start; clients need static addresses");
 
     wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
     ESP_ERROR_CHECK(esp_wifi_init(&cfg));
@@ -350,6 +351,14 @@ bool wifi_ap_find_by_ip(uint32_t ip, wb_client_t *out)
         if (list[i].ip == ip) { *out = list[i]; return true; }
     }
     return false;
+}
+
+int wifi_ap_is_associated(const uint8_t mac[6])
+{
+    uint16_t aid = 0;
+    esp_err_t e = esp_wifi_ap_get_sta_aid(mac, &aid);
+    if (e == ESP_OK) return aid != 0;
+    return e == ESP_ERR_NOT_FOUND ? 0 : -1;
 }
 
 esp_err_t wifi_ap_kick(const uint8_t mac[6])

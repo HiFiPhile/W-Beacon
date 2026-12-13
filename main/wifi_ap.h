@@ -48,6 +48,8 @@ int  wifi_ap_get_clients(wb_client_t *out, int max);
 void wifi_ap_get_info(wb_ap_info_t *out);
 int  wifi_ap_get_events(wb_event_t *out, int max);   /* newest first */
 bool wifi_ap_find_by_ip(uint32_t ip, wb_client_t *out);
+/* 1 associated, 0 confirmed not associated, -1 unknown (driver error) */
+int  wifi_ap_is_associated(const uint8_t mac[6]);
 esp_err_t wifi_ap_kick(const uint8_t mac[6]);
 const char *wifi_reason_str(uint16_t reason);
 const char *wifi_event_name(uint8_t type);

@@ -6,7 +6,7 @@ Firmware that turns an ESP32-S3 USB dongle into a configurable 2.4 GHz test acce
 * **USB configuration**: SSID, PSK (or open), auth mode, channel, TX power, bandwidth, PHY mode, hidden SSID, max clients, beacon interval, DTIM, country, AP IP and more. Changes are staged, applied live and saved to flash.
 * **Metrics for connected devices**: an HTTP dashboard and JSON endpoints list every client (MAC, IP, hostname, RSSI, PHY, connected time), a connect/disconnect log with reason codes, and the beacon's own AP, CPU, temperature, heap and iperf state. `/metrics` exports the main gauges in Prometheus format.
 * **iperf3 server** (port 5201): TCP and UDP; normal, `-R` reverse and `--bidir` modes; up to 8 data streams in total (`-P 8`, or `--bidir -P 4`); `-b`, `-t`, `-n`, `-k`, `-O`, `--get-server-output`, `--udp-counters-64bit`. UDP block size up to 1472 bytes; iperf3's `-b rate/burst` burst count is ignored. As in upstream iperf3, the client ends `-n`/`-k` tests. A test is dropped when no data moves for 10 s (longer at very low `-b` rates), when the client leaves the AP, or when the control connection's keepalive fails (about 20 s). Without PSRAM the stream limit is 4.
-* **LCD**: 4 pages (overview / clients / iperf / system). The display switches to the iperf page automatically while a test runs.
+* **LCD**: 4 pages (overview / clients / iperf / system). The display switches to the iperf page automatically while a test runs; the last-result view shows UDP loss/jitter for one-direction tests and throughput only for `--bidir`.
 
 ## Build & flash
 
@@ -71,11 +71,11 @@ Open the dongle's serial port (`idf.py monitor` or any terminal; the baud rate i
 | `kick <mac>` | deauthenticate a station |
 | `log <level> [tag]`, `version`, `reboot`, `help` | |
 
-Parameters: `ssid`, `psk` (`none` = no passphrase: an open network with `auth auto` or `auth open`), `auth` (auto/open/wpa2/wpa3/wpa2wpa3/wpawpa2), `channel`, `power` (requested maximum, dBm 2–20; the driver maps ranges to its supported levels, e.g. 10 → 8.5 and 19.75 → 18, and `status` shows the driver-reported maximum, not a radiated-power measurement), `bw` (20/40), `proto` (b/bg/bgn), `hidden`, `maxconn` (1–15), `beacon` (TU, multiple of 100), `dtim`, `country`, `ip`, `gateway`, `iperf`, `iperf_port`, `board`, `lcd_*`, `led`.
+Parameters: `ssid`, `psk` (`none` = no passphrase: an open network with `auth auto` or `auth open`; an empty value is refused so that a mistyped or stripped PSK can't open the network), `auth` (auto/open/wpa2/wpa3/wpa2wpa3/wpawpa2), `channel`, `power` (requested maximum, dBm 2–20; the driver maps ranges to its supported levels, e.g. 10 → 8.5 and 19.75 → 18, and `status` shows the driver-reported maximum, not a radiated-power measurement), `bw` (20/40), `proto` (b/bg/bgn), `hidden`, `maxconn` (1–15), `beacon` (TU, multiple of 100), `dtim`, `country`, `ip`, `gateway`, `iperf`, `iperf_port`, `board`, `lcd_*`, `led`.
 
-`gateway` (default 0): the beacon has no uplink, so by default its DHCP server offers no router. Clients such as a laptop on Ethernet keep their own internet route while they test. Set `gateway 1` for clients that refuse a network without a gateway. A DNS server is never offered: the firmware runs its own small DHCP server (`main/dhcps.c`), because ESP-IDF's always advertises the AP as DNS. It is authoritative for the /24 (a client gets its previous address back after a beacon reboot) and hands out .2–.33; use addresses above that for static clients.
+`gateway` (default 0): the beacon has no uplink, so by default its DHCP server offers no router. Clients such as a laptop on Ethernet keep their own internet route while they test. Set `gateway 1` for clients that refuse a network without a gateway. A DNS server is never offered: the firmware runs its own small DHCP server (`main/dhcps.c`), because ESP-IDF's always advertises the AP as DNS. It is authoritative for the /24: after a beacon reboot a client gets its previous address back if no other station took it first. The pool is 32 addresses from .2 (.2–.33, or up to .34 when the AP address itself is inside that range); use .35–.254 for static clients.
 
-`set` checks each value's range; `apply` validates the whole configuration (PSK vs auth mode, channel vs country, reserved ports). If the AP cannot be started, `apply` tries to restore the previous settings and reports separately if that also fails. A new iperf port is confirmed listening before it is saved. Running `apply` with no pending changes also restarts a stopped AP.
+`set` checks each value's range; `apply` validates the whole configuration (PSK vs auth mode, channel vs country, reserved ports). If the AP cannot be started, `apply` tries to restore the previous settings and reports separately if that also fails. A new iperf port (with `iperf 1`) is confirmed listening before it is saved; if it fails, the previous listener is restored and checked. Running `apply` with no pending changes also restarts a stopped AP.
 
 ```
 wbeacon> set "ssid=Lab AP 1" psk=12345678 ch=11 power=8.5
@@ -87,7 +87,7 @@ Defaults: SSID `W-Beacon-XXXX` (last bytes of the MAC), PSK `wbeacon123`, WPA2, 
 
 ### Host script
 
-`tools/wbeacon.py` (needs `pip install pyserial`) automates the console. It exits non-zero when the firmware reports an error, doesn't answer, or a `set`/`apply` gets no `ok`; commands longer than the console's 250-byte line are refused instead of being truncated:
+`tools/wbeacon.py` (needs `pip install pyserial`) automates the console. It exits non-zero when the firmware reports an error, doesn't answer, or a `set`/`apply` gets no `ok`; commands over 250 bytes (the firmware's line buffer is 256) and non-ASCII characters are refused instead of being truncated or stripped. The firmware console accepts printable ASCII only, so SSIDs and PSKs must be ASCII:
 
 ```
 python tools/wbeacon.py --list

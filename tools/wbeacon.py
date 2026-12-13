@@ -40,7 +40,16 @@ MAX_ARGS = 30             # esp_console splits at most 32 argv entries (incl. co
 
 def is_fail_line(line):
     t = line.strip()
-    return t in FAIL_LINES or t.startswith(FAIL_PREFIXES)
+    return t in FAIL_LINES or t.startswith(FAIL_PREFIXES) or t.startswith("error:")
+
+
+def check_ascii(text):
+    """The firmware console keeps only printable ASCII (0x20-0x7e) and silently drops the rest,
+    which could turn a PSK into something else (or empty). Refuse such input up front."""
+    bad = sorted({c for c in text if not (0x20 <= ord(c) <= 0x7E)})
+    if bad:
+        raise ConsoleError("unsupported character(s) %s: only printable ASCII can be sent to the console"
+                           % ", ".join(repr(c) for c in bad))
 
 
 class ConsoleError(Exception):
@@ -99,11 +108,17 @@ class Console:
 
     def cmd(self, line, timeout=None, expect_ok=False):
         """Run one command; returns (ok, text). expect_ok: success also needs an 'ok' line."""
+        check_ascii(line)
         if len(line.encode()) > MAX_LINE:
             raise ConsoleError(f"command too long for the console ({len(line.encode())} > {MAX_LINE} bytes); split it")
         self.s.reset_input_buffer()
         self.s.write(line.encode() + b"\r")
-        out = self._read_until_prompt(timeout or self.timeout)
+        try:
+            out = self._read_until_prompt(timeout or self.timeout)
+        except ConsoleError as e:
+            if "rebooting" in str(e):            # board change: the device restarts before a prompt
+                return True, "ok, rebooting"
+            raise
         lines = out.replace("\r", "").split("\n")
         body = []
         for l in lines:
@@ -114,8 +129,9 @@ class Console:
         ok = not any(is_fail_line(l) for l in body)
         if expect_ok and not any(l.strip().startswith("ok") for l in body):
             ok = False
-        if not ok and any(l.strip().startswith("error") for l in body):
-            body = [l for l in body if not is_fail_line(l)]   # firmware already explained
+        if not ok and any(l.strip().startswith("error:") for l in body):
+            # firmware already explained: drop only the REPL's generic diagnostic lines
+            body = [l for l in body if l.strip().startswith("error:") or not is_fail_line(l)]
         text = "\n".join(body)
         if not text and not ok:
             text = "error: no response"

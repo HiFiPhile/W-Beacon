@@ -203,7 +203,13 @@ int config_set(wb_config_t *c, const char *key, const char *val, char *err, size
     switch (p->type) {
     case P_STR: {
         const char *v = val;
-        if (p->off == OFF(psk) && (!strcasecmp(v, "none") || !strcmp(v, "-"))) v = "";
+        if (p->off == OFF(psk)) {
+            if (!*v) {
+                snprintf(err, errlen, "empty psk: use 'none' for an open network (non-ASCII characters are not supported)");
+                return -1;
+            }
+            if (!strcasecmp(v, "none") || !strcmp(v, "-")) v = "";
+        }
         size_t len = strlen(v);
         if ((int)len < p->min || (int)len > p->max) {
             snprintf(err, errlen, "%s length must be %d..%d", p->key, p->min, p->max);
@@ -470,7 +476,7 @@ void config_init(void)
             err = nvs_get_blob(h, NVS_KEY, &tmp, &len);
             bool known = (tmp.version == 1 && len == CFG_V1_SIZE) || (tmp.version == CFG_VERSION && len == sizeof(tmp));
             if (err == ESP_OK && tmp.magic == CFG_MAGIC && known && tmp.size == len) {
-                migrated = tmp.version != CFG_VERSION;
+                bool old_layout = tmp.version != CFG_VERSION;
                 tmp.version = CFG_VERSION;
                 tmp.size = sizeof(tmp);
                 tmp.ssid[32] = 0;
@@ -479,6 +485,7 @@ void config_init(void)
                 char e[80];
                 if (config_validate(&tmp, e, sizeof(e))) {
                     c = tmp;
+                    migrated = old_layout;      /* persist only an accepted migration */
                     ESP_LOGI(TAG, "loaded configuration from NVS");
                 } else {
                     /* keep at least the hardware selection */

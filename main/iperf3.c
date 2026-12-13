@@ -94,6 +94,8 @@ typedef struct {
     bool     peer_valid;
     double   peer_jitter;
     uint64_t peer_errors, peer_packets;
+    bool     peer_sent_valid;   /* client's sent-packet count for streams we receive */
+    uint64_t peer_sent;
 } stream_t;
 
 typedef struct {
@@ -104,6 +106,7 @@ typedef struct {
     struct in_addr peer_addr;
     bool     udp, reverse, bidir, udp64, server_output;
     int      parallel, duration, omit, blksize;
+    int      client_len;         /* block size the client negotiated (its pacing unit) */
     uint64_t rate;
     int      udp_fd;
     stream_t st[IPF_MAX_STREAMS];
@@ -112,6 +115,9 @@ typedef struct {
     bool     omitting;
     bool     stream_err;
     int64_t  t_station;          /* last check that the client is still associated */
+    int64_t  t_txprog;           /* last successful local transmission */
+    bool     have_mac;
+    uint8_t  peer_mac[6];
     int64_t  t_sample;
     uint64_t sample_rx, sample_tx;
 } test_t;
@@ -289,6 +295,7 @@ static void status_sample(int64_t now)
 
 void iperf3_get_status(iperf3_status_t *out)
 {
+    if (!s_lock) { memset(out, 0, sizeof(*out)); return; }   /* disabled at boot (no memory) */
     xSemaphoreTake(s_lock, portMAX_DELAY);
     *out = s_status;
     xSemaphoreGive(s_lock);
@@ -368,6 +375,7 @@ static bool parse_params(cJSON *j, int *ierr)
     s_t.parallel = (int)d;
     if (!jint(j, "len", 0, 0, 1 << 24, &d)) { *ierr = IE_BLOCKSIZE; return false; }
     s_t.blksize = (int)d;
+    s_t.client_len = s_t.blksize ? s_t.blksize : (s_t.udp ? 1460 : 128 * 1024);
     if (!jint(j, "bandwidth", 0, 0, 1e12, &d)) return false;
     s_t.rate = (uint64_t)d;
     if (!jint(j, "num", 0, 0, 1e18, &d) || !jint(j, "blockcount", 0, 0, 1e18, &d)) return false;
@@ -407,13 +415,16 @@ static bool add_stream(int fd, const struct sockaddr_in *peer)
 
 static void start_test(void)
 {
+    for (int i = 0; i < s_t.nst; i++) {
+        if (!s_t.st[i].udp && s_t.st[i].fd < 0) { test_cleanup(true, "data stream closed during setup"); return; }
+    }
     if (send_state(TEST_START) < 0 || send_state(TEST_RUNNING) < 0) {
         test_cleanup(true, "control write failed");
         return;
     }
     int64_t now = now_us();
     s_t.phase = PH_RUN;
-    s_t.t_start = s_t.t_meas = s_t.t_sample = s_t.t_progress = s_t.t_station = now;
+    s_t.t_start = s_t.t_meas = s_t.t_sample = s_t.t_progress = s_t.t_station = s_t.t_txprog = now;
     s_t.omitting = s_t.omit > 0;
     ESP_LOGI(TAG, "test start: %s %s P%d t=%d omit=%d len=%d rate=%llu from %s",
              s_t.udp ? "UDP" : "TCP", s_t.bidir ? "bidir" : (s_t.reverse ? "reverse" : "normal"),
@@ -443,6 +454,9 @@ static void accept_control(int fd, const struct sockaddr_in *from)
     s_t.cookie[COOKIE_SIZE - 1] = 0;
     s_t.phase = PH_CREATE;           /* busy from here */
     s_t.t_phase = s_t.t_station = now_us();
+    wb_client_t wc;
+    s_t.have_mac = wifi_ap_find_by_ip(s_t.peer_addr.s_addr, &wc);
+    if (s_t.have_mac) memcpy(s_t.peer_mac, wc.mac, 6);
     status_update(IPF_SETUP);
 
     if (send_state(PARAM_EXCHANGE) < 0) { test_cleanup(true, "control write failed"); return; }
@@ -610,13 +624,14 @@ static void tcp_readable(stream_t *s)
     }
 }
 
-/* bytes a stream may have sent by now under -b pacing; UINT64_MAX if unlimited */
+/* -b pacing: a stream may send its next block once bytes_sent <= rate * elapsed
+ * (the first block goes immediately, the second after one block time) */
 static uint64_t allowed_bytes(int64_t now)
 {
     if (!s_t.rate) return UINT64_MAX;
     int64_t el = now - s_t.t_start;
     if (el < 0) el = 0;
-    return (uint64_t)((double)s_t.rate / 8.0 * el / 1e6) + s_t.blksize;
+    return (uint64_t)((double)s_t.rate / 8.0 * el / 1e6);
 }
 
 /* internal RAM only: PSRAM (if present) must not hide internal exhaustion */
@@ -625,7 +640,7 @@ static bool heap_low(void) { return heap_caps_get_free_size(MALLOC_CAP_INTERNAL)
 /* returns true if the stack is congested (back off) */
 static bool tcp_send(stream_t *s, int64_t now)
 {
-    if (s->fd < 0 || s->bytes >= allowed_bytes(now)) return false;
+    if (s->fd < 0 || s->bytes > allowed_bytes(now)) return false;
     if (heap_low()) return true;
     int n = send(s->fd, s_txbuf, s_t.blksize, MSG_DONTWAIT);
     if (n > 0) {
@@ -644,7 +659,7 @@ static bool tcp_send(stream_t *s, int64_t now)
 static bool udp_send(stream_t *s, int64_t now)
 {
     for (int burst = 0; burst < 16; burst++) {
-        if (s->bytes >= allowed_bytes(now)) return false;
+        if (s->bytes > allowed_bytes(now)) return false;
         if (heap_low()) return true;
         struct timeval tv;
         gettimeofday(&tv, NULL);
@@ -662,7 +677,7 @@ static bool udp_send(stream_t *s, int64_t now)
         s->packet_count = pc;
         s->bytes += n;
         s->blocks++;
-        /* not progress: a UDP send succeeds even when the peer is gone */
+        s_t.t_txprog = now;     /* local progress only: a UDP send succeeds even if the peer is gone */
     }
     return false;
 }
@@ -710,24 +725,36 @@ static bool jnum(cJSON *o, const char *key, bool required, double *out)
     return true;
 }
 
+static bool integral(double v) { return floor(v) == v; }
+
+/* the client must report each negotiated stream exactly once */
 static bool parse_client_results(cJSON *cj)
 {
     cJSON *arr = cJSON_GetObjectItem(cj, "streams");
-    if (!cJSON_IsObject(cj) || !cJSON_IsArray(arr)) return false;
+    if (!cJSON_IsObject(cj) || !cJSON_IsArray(arr) || cJSON_GetArraySize(arr) != s_t.nst) return false;
+    bool seen[IPF_MAX_STREAMS] = { 0 };
     cJSON *it;
     cJSON_ArrayForEach(it, arr) {
         double id, jit, err, pk, oerr, opk;
-        if (!jnum(it, "id", true, &id) || floor(id) != id) return false;
-        for (int i = 0; i < s_t.nst; i++) {
-            stream_t *s = &s_t.st[i];
-            if (s->id != (int)id || !s->sender) continue;
-            if (!jnum(it, "jitter", true, &jit) || jit > 3600 || !jnum(it, "errors", true, &err) ||
-                !jnum(it, "packets", true, &pk) || !jnum(it, "omitted_errors", false, &oerr) ||
-                !jnum(it, "omitted_packets", false, &opk)) break;          /* unusable: leave peer_valid false */
+        if (!jnum(it, "id", true, &id) || !integral(id) || id > 1000) return false;
+        int k = -1;
+        for (int i = 0; i < s_t.nst; i++) if (s_t.st[i].id == (int)id) k = i;
+        if (k < 0 || seen[k]) return false;                     /* unknown or duplicate id */
+        seen[k] = true;
+        stream_t *s = &s_t.st[k];
+        if (!s_t.udp) continue;
+        if (!jnum(it, "jitter", true, &jit) || jit > 60 || !jnum(it, "errors", true, &err) ||
+            !jnum(it, "packets", true, &pk) || !jnum(it, "omitted_errors", false, &oerr) ||
+            !jnum(it, "omitted_packets", false, &opk) || !integral(err) || !integral(pk) ||
+            !integral(oerr) || !integral(opk) || err > pk || oerr > err || opk > pk) continue;   /* unusable */
+        if (s->sender) {                       /* client received: its loss/jitter */
             s->peer_valid = true;
             s->peer_jitter = jit;
-            s->peer_errors = err > oerr ? (uint64_t)(err - oerr) : 0;
-            s->peer_packets = pk > opk ? (uint64_t)(pk - opk) : 0;
+            s->peer_errors = (uint64_t)(err - oerr);
+            s->peer_packets = (uint64_t)(pk - opk);
+        } else {                               /* client sent: its packet count reveals trailing loss */
+            s->peer_sent_valid = true;
+            s->peer_sent = (uint64_t)pk;
         }
     }
     return true;
@@ -771,8 +798,15 @@ static void finish_test(void)
         } else {
             r.rx_bytes += b;
             if (s_t.udp) {
-                r.rx_lost += sub0(s->cnt_error, s->omit_errors);
-                r.rx_packets += sub0(s->packet_count, s->omit_packets);
+                uint64_t lost = sub0(s->cnt_error, s->omit_errors);
+                uint64_t seen = sub0(s->packet_count, s->omit_packets);    /* highest sequence */
+                uint64_t total = seen;
+                if (s->peer_sent_valid && s->peer_sent > s->packet_count) {
+                    lost += s->peer_sent - s->packet_count;                 /* lost after the last one we got */
+                    total = sub0(s->peer_sent, s->omit_packets);
+                }
+                r.rx_lost += lost;
+                r.rx_packets += total;
                 rjit += s->jitter;
                 nrx++;
             }
@@ -830,9 +864,9 @@ static void finish_test(void)
     if (wr < 0 || send_state(DISPLAY_RESULTS) < 0) { test_cleanup(true, "sending results failed"); return; }
 
     int8_t st = 0;
-    /* IPERF_DONE, or a plain close / silence (accepted like upstream); anything else is an error */
+    /* iperf3 clients always finish with IPERF_DONE; a close or silence means it rejected our results */
     bool got = read_full(s_t.ctrl, &st, 1, now_us() + 3000000) == 0;
-    bool failed = s_t.stream_err || (got && st != IPERF_DONE);
+    bool failed = s_t.stream_err || !got || st != IPERF_DONE;
     ESP_LOGI(TAG, "test done: rx %.2f Mbps, tx %.2f Mbps, %.1f s%s", r.rx_mbps, r.tx_mbps, secs,
              failed ? " (stream error)" : "");
     xSemaphoreTake(s_lock, portMAX_DELAY);
@@ -912,18 +946,20 @@ static bool check_timeouts(int64_t now)
         if (now - s_t.t_start > limit) { test_cleanup(true, "test overran its duration"); return true; }
         /* progress = data received, or TCP data accepted by a live connection. A test where we only
          * send UDP has no such signal; the station check and control keepalive cover it. */
-        bool watch = !s_t.udp || !s_t.reverse || s_t.bidir;
         int64_t idle = IDLE_TIMEOUT_US;
         if (s_t.rate) {                                 /* low -b rates legitimately pause longer */
-            int64_t per_block = (int64_t)((double)s_t.blksize * 8e6 / s_t.rate);
+            int len = s_t.client_len > s_t.blksize ? s_t.client_len : s_t.blksize;
+            int64_t per_block = (int64_t)((double)len * 8e6 / s_t.rate);
             if (3 * per_block > idle) idle = 3 * per_block;
         }
-        if (watch && now - s_t.t_progress > idle) { test_cleanup(true, "no data moving"); return true; }
+        bool pure_udp_tx = s_t.udp && s_t.reverse && !s_t.bidir;
+        if (!pure_udp_tx && now - s_t.t_progress > idle) { test_cleanup(true, "no data moving"); return true; }
+        if (pure_udp_tx && now - s_t.t_txprog > idle) { test_cleanup(true, "unable to transmit"); return true; }
     }
-    if (s_t.phase != PH_IDLE && now - s_t.t_station > 1000000) {
+    /* association check by MAC (resolved at setup); unknown -> rely on control keepalive */
+    if (s_t.phase != PH_IDLE && s_t.have_mac && now - s_t.t_station > 1000000) {
         s_t.t_station = now;
-        wb_client_t c;
-        if (!wifi_ap_find_by_ip(s_t.peer_addr.s_addr, &c)) {
+        if (wifi_ap_is_associated(s_t.peer_mac) == 0) {
             test_cleanup(true, "client left the AP");
             return true;
         }
@@ -969,12 +1005,12 @@ static void iperf3_task(void *arg)
             for (int i = 0; i < s_t.nst; i++) {
                 stream_t *s = &s_t.st[i];
                 if (!s->sender) continue;
-                if (s->bytes < allow) {
+                if (s->bytes <= allow) {
                     if (s->udp) timeout_us = 0;
                     else if (s->fd >= 0) FD_SET(s->fd, &wfds);
                 } else if (s_t.rate) {
                     /* time until this stream may send one more block */
-                    int64_t due = s_t.t_start + (int64_t)((double)(s->bytes - s_t.blksize + 1) * 8e6 / s_t.rate);
+                    int64_t due = s_t.t_start + (int64_t)((double)s->bytes * 8e6 / s_t.rate);
                     int64_t wait = due - now;
                     if (wait < 1000) wait = 1000;
                     if (wait < timeout_us) timeout_us = wait;
@@ -1044,25 +1080,29 @@ static void iperf3_task(void *arg)
 
 void iperf3_configure(bool enable, uint16_t port)
 {
+    if (!s_lock) return;
     s_want = ((uint32_t)(enable ? 1 : 0) << 16) | port;
 }
 
 void iperf3_init(void)
 {
     s_lock = xSemaphoreCreateMutex();
-    configASSERT(s_lock);
     /* data buffers in PSRAM when present; without PSRAM limit the stream count */
     bool psram = heap_caps_get_total_size(MALLOC_CAP_SPIRAM) > 0;
     s_rxbuf = psram ? heap_caps_malloc(IPF_BUF_SIZE, MALLOC_CAP_SPIRAM) : NULL;
     s_txbuf = psram ? heap_caps_malloc(IPF_BUF_SIZE, MALLOC_CAP_SPIRAM) : NULL;
     if (!s_rxbuf) s_rxbuf = heap_caps_malloc(IPF_BUF_SIZE, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     if (!s_txbuf) s_txbuf = heap_caps_malloc(IPF_BUF_SIZE, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-    configASSERT(s_rxbuf && s_txbuf);
+    if (!s_lock || !s_rxbuf || !s_txbuf) {      /* keep booting without iperf: the console must start */
+        ESP_LOGE(TAG, "out of memory: iperf3 server disabled");
+        if (s_lock) s_status.state = IPF_OFF;
+        return;
+    }
     if (!psram) s_max_streams = MAX_STREAMS_NO_PSRAM;
     for (int i = 0; i < IPF_BUF_SIZE; i++) s_txbuf[i] = "0123456789"[i % 10];
     memset(&s_t, 0, sizeof(s_t));
     s_t.ctrl = s_t.udp_fd = -1;
     s_status.state = IPF_OFF;
-    BaseType_t ok = xTaskCreatePinnedToCore(iperf3_task, "iperf3", 8192, NULL, 5, NULL, 1);
-    configASSERT(ok == pdPASS);
+    if (xTaskCreatePinnedToCore(iperf3_task, "iperf3", 8192, NULL, 5, NULL, 1) != pdPASS)
+        ESP_LOGE(TAG, "cannot start iperf3 task");
 }

@@ -155,8 +155,10 @@ int console_apply(void)
         iperf3_configure(g_staged.iperf_en, g_staged.iperf_port);
         if (!iperf_wait(g_staged.iperf_en, g_staged.iperf_port, 8000)) {
             iperf3_configure(old.iperf_en, old.iperf_port);
-            printf("error: iperf3 could not %s port %u; previous setting kept\n",
-                   g_staged.iperf_en ? "listen on" : "stop on", g_staged.iperf_port);
+            bool back = iperf_wait(old.iperf_en, old.iperf_port, 8000);
+            printf("error: iperf3 could not %s port %u; %s\n",
+                   g_staged.iperf_en ? "listen on" : "stop on", g_staged.iperf_port,
+                   back ? "previous setting restored" : "previous listener did NOT come back (see status)");
             if (f & CFG_F_WIFI) {
                 const char *step2 = "?";
                 if (wifi_ap_apply(&old, &step2) != ESP_OK) printf("error: AP restore failed at %s\n", step2);
