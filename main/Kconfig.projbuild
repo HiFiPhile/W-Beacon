@@ -1,0 +1,29 @@
+menu "W-Beacon"
+
+    choice WB_DEFAULT_BOARD
+        prompt "Default board (can be changed at runtime with 'set board')"
+        default WB_BOARD_TDONGLE
+        config WB_BOARD_TDONGLE
+            bool "LilyGO T-Dongle-S3"
+        config WB_BOARD_POCKET
+            bool "Pocket-Dongle-S3 (ESP32-S3 0.96 LCD)"
+    endchoice
+
+    config WB_DEFAULT_SSID
+        string "Default SSID (empty = W-Beacon-XXXX from MAC)"
+        default ""
+
+    config WB_DEFAULT_PSK
+        string "Default PSK (empty = open network)"
+        default "wbeacon123"
+
+    config WB_DEFAULT_CHANNEL
+        int "Default channel"
+        range 1 14
+        default 6
+
+    config WB_DEFAULT_COUNTRY
+        string "Default country code"
+        default "CN"
+
+endmenu

@@ -1,0 +1,78 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>W-Beacon</title>
+<style>
+:root{--bg:#0f1419;--card:#1a2129;--fg:#e6e6e6;--mut:#8b98a5;--acc:#4fc3f7;--ok:#66bb6a;--warn:#ffca28;--bad:#ef5350}
+*{box-sizing:border-box}body{margin:0;font:14px/1.4 system-ui,sans-serif;background:var(--bg);color:var(--fg)}
+header{padding:12px 16px;background:var(--card);display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px}
+h1{font-size:18px;margin:0}h1 span{color:var(--acc)}h2{font-size:13px;text-transform:uppercase;letter-spacing:.06em;color:var(--mut);margin:0 0 8px}
+main{padding:12px;display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(280px,1fr))}
+.card{background:var(--card);border-radius:8px;padding:12px}.wide{grid-column:1/-1}
+dl{display:grid;grid-template-columns:auto 1fr;gap:2px 12px;margin:0}dt{color:var(--mut)}dd{margin:0;font-variant-numeric:tabular-nums}
+table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}th,td{text-align:left;padding:4px 6px;border-bottom:1px solid #26303a;white-space:nowrap}
+th{color:var(--mut);font-weight:500}.ok{color:var(--ok)}.warn{color:var(--warn)}.bad{color:var(--bad)}.me{background:#1f3344}
+.big{font-size:28px;font-weight:600}.mut{color:var(--mut)}code{background:#0b0f13;padding:1px 5px;border-radius:4px}
+.scroll{overflow-x:auto}
+</style></head><body>
+<header><h1>W-Beacon <span id="ssid"></span></h1><div class="mut" id="upd">connecting…</div></header>
+<main>
+<section class="card"><h2>Access point</h2><dl id="ap"></dl></section>
+<section class="card"><h2>Device</h2><dl id="dev"></dl></section>
+<section class="card"><h2>iperf3 server</h2><div id="ipf"></div></section>
+<section class="card wide"><h2>Clients (<span id="ncl">0</span>)</h2><div class="scroll"><table>
+<thead><tr><th>MAC</th><th>IP</th><th>Hostname</th><th>RSSI</th><th>PHY</th><th>AID</th><th>Connected</th></tr></thead>
+<tbody id="cl"></tbody></table></div></section>
+<section class="card wide"><h2>Events</h2><div class="scroll"><table>
+<thead><tr><th>Uptime</th><th>Event</th><th>MAC</th><th>IP</th><th>Detail</th></tr></thead>
+<tbody id="ev"></tbody></table></div></section>
+<section class="card wide mut">API: <code>/api/status</code> <code>/api/clients</code> <code>/api/self</code>
+<code>/api/events</code> <code>/api/device</code> <code>/api/iperf</code> <code>/metrics</code> (Prometheus)</section>
+</main>
+<script>
+const $=id=>document.getElementById(id);
+const esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const dur=s=>{s=Math.floor(s);const d=Math.floor(s/86400),h=Math.floor(s%86400/3600),m=Math.floor(s%3600/60),x=s%60;
+ return (d?d+'d ':'')+String(h).padStart(2,'0')+':'+String(m).padStart(2,'0')+':'+String(x).padStart(2,'0')};
+const dl=o=>Object.entries(o).map(([k,v])=>`<dt>${esc(k)}</dt><dd>${v}</dd>`).join('');
+const rc=r=>r>-60?'ok':r>-75?'warn':'bad';
+const kb=b=>(b/1024).toFixed(0)+' KB';
+let me=null;
+const get=async(u)=>{const c=new AbortController();const t=setTimeout(()=>c.abort(),4000);
+ try{const r=await fetch(u,{signal:c.signal});if(!r.ok)throw new Error(r.status);return await r.json()}finally{clearTimeout(t)}};
+let meAt=0;
+async function tick(){
+ try{
+  const [s,e]=await Promise.all([get('/api/status'),get('/api/events')]);
+  if(!me||Date.now()-meAt>30000){try{me=(await get('/api/self')).your_ip;meAt=Date.now()}catch(_){me=null}}
+  const a=s.ap,d=s.device,i=s.iperf;
+  $('ssid').textContent=a.ssid;
+  $('ap').innerHTML=dl({SSID:esc(a.ssid)+(a.hidden?' (hidden)':''),Security:a.auth,Channel:a.channel+(a.second!='none'?' + '+a.second:''),
+   Bandwidth:a.bw_mhz+' MHz',PHY:'802.11'+a.proto,'TX power':a.tx_power_dbm.toFixed(2)+' dBm',Country:a.country,
+   BSSID:a.bssid,'IP':a.ip,Clients:a.clients+' / '+a.max_conn,'DHCP gateway':a.dhcp_gateway?'offered':'not offered','Beacon / DTIM':a.beacon_tu+' TU / '+a.dtim,
+   'Assoc / disassoc':a.assoc_total+' / '+a.disassoc_total});
+  $('dev').innerHTML=dl({Board:d.board,Firmware:d.fw+' (IDF '+esc(d.idf)+')',Uptime:dur(d.uptime_s),'CPU':d.cpu_pct.map(c=>c.toFixed(1)+'%').join(' / '),
+   Temperature:d.temp_c.toFixed(1)+' °C','Heap free':kb(d.heap_free)+' (min '+kb(d.heap_min)+')','Largest block':kb(d.heap_largest),'PSRAM free':d.psram_total?kb(d.psram_free)+' / '+kb(d.psram_total):'none',
+   'Reset reason':d.reset_reason,MAC:d.mac,'IP pkts rx/tx':(s.net.ip_rx??'-')+' / '+(s.net.ip_tx??'-'),'TCP drop/err':(s.net.tcp_drop??'-')+' / '+(s.net.tcp_err??'-')});
+  let h='';
+  if(i.state=='running'){
+   h+=`<div class="big">${i.rx_mbps.toFixed(1)} <span class="mut">rx</span> · ${i.tx_mbps.toFixed(1)} <span class="mut">tx</span> Mbps</div>`;
+   h+=`<dl>${dl({Peer:i.peer,Test:i.proto.toUpperCase()+' '+i.mode+' ×'+i.streams,Elapsed:i.elapsed_s.toFixed(1)+' / '+i.duration_s+' s'})}</dl>`;
+  }else{
+   h+=`<dl>${dl({State:i.enabled?i.state:'disabled',Port:i.port,'Tests':i.tests_done+' ok, '+i.tests_failed+' failed'})}</dl>`;
+   h+=`<p class="mut">Run <code>iperf3 -c ${esc(a.ip)}${i.port!=5201?' -p '+i.port:''}</code> (add <code>-R</code> for download, <code>-u -b 20M</code> for UDP)</p>`;
+  }
+  if(i.last){const l=i.last;h+=`<h2 style="margin-top:10px">Last test</h2><dl>${dl({Peer:l.peer,Test:l.proto.toUpperCase()+' '+l.mode+' ×'+l.streams+', '+l.secs+' s',
+   'RX':l.rx_mbps.toFixed(2)+' Mbps','TX':l.tx_mbps.toFixed(2)+' Mbps',...(l.udp_rx?{'RX jitter / loss':l.udp_rx.jitter_ms.toFixed(3)+' ms / '+l.udp_rx.lost+'/'+l.udp_rx.packets}:{}),...(l.udp_tx?{'TX jitter / loss':l.udp_tx.jitter_ms.toFixed(3)+' ms / '+l.udp_tx.lost+'/'+l.udp_tx.packets+' (client)'}:{})})}</dl>`}
+  $('ipf').innerHTML=h;
+  $('ncl').textContent=s.clients.length;
+  $('cl').innerHTML=s.clients.map(c=>{const you=!!me&&c.ip===me;return `<tr class="${you?'me':''}"><td>${c.mac}</td><td>${esc(c.ip??'-')}${you?' (you)':''}</td><td>${esc(c.hostname)}</td>
+   <td class="${rc(c.rssi)}">${c.rssi} dBm</td><td>${c.phy}</td><td>${c.aid}</td><td>${dur(c.connected_s)}</td></tr>`}).join('')||'<tr><td colspan=7 class="mut">none</td></tr>';
+  $('ev').innerHTML=e.map(x=>`<tr><td>${dur(x.t_s)}</td><td>${x.event}</td><td>${x.mac??''}</td><td>${esc(x.ip??'')}</td>
+   <td>${x.reason!==undefined?x.reason+' '+esc(x.reason_str):''}</td></tr>`).join('');
+  $('upd').textContent='updated '+new Date().toLocaleTimeString();
+ }catch(err){$('upd').textContent='offline: '+err}
+}
+async function loop(){await tick();setTimeout(loop,2000)}
+loop();
+</script></body></html>
