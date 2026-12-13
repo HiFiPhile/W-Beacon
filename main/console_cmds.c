@@ -18,6 +18,7 @@
 #include "lwip/inet.h"
 
 #define TAG "console"
+#define CONSOLE_MAX_ARGS 32       /* esp_console default max_cmdline_args (argv entries incl. NULL) */
 
 static void print_json(cJSON *j)
 {
@@ -94,6 +95,12 @@ static int cmd_set(int argc, char **argv)
         printf("usage: set <key> <value> | set key=value [key=value ...]\n");
         return 1;
     }
+    /* esp_console silently drops arguments beyond its limit: refuse a possibly truncated line */
+    if (argc >= CONSOLE_MAX_ARGS - 1) {
+        printf("error: too many arguments in one line (max %d); split into several 'set' commands\n",
+               CONSOLE_MAX_ARGS - 2);
+        return 1;
+    }
     char err[96];
     wb_config_t tmp = g_staged;
     if (argc == 3 && !strchr(argv[1], '=')) {
@@ -134,6 +141,10 @@ int console_apply(void)
     wb_ap_info_t ai;
     wifi_ap_get_info(&ai);
     if (!ai.running) f |= CFG_F_WIFI;          /* 'apply' also recovers a stopped AP */
+    iperf3_status_t ist;
+    iperf3_get_status(&ist);
+    if (g_staged.iperf_en && (ist.state == IPF_OFF || ist.port != g_staged.iperf_port))
+        f |= CFG_F_IPERF;                      /* ... and re-checks a listener that is not up */
     bool reboot = g_staged.board != g_boot_board;
     wb_config_t old = g_cfg;
 
@@ -300,6 +311,7 @@ static int cmd_events(int argc, char **argv)
     if (argc >= 2) { print_json(metrics_json_events()); return 0; }
     static wb_event_t ev[48];
     int n = wifi_ap_get_events(ev, 48);
+    if (n == 0) printf("(no events)\n");
     for (int i = n - 1; i >= 0; i--) {
         printf("  %8lus %-10s", (unsigned long)ev[i].t_s, wifi_event_name(ev[i].type));
         if (ev[i].type <= WB_EV_IP) printf(" " MACSTR " aid %d", MAC2STR(ev[i].mac), ev[i].aid);

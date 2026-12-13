@@ -111,7 +111,8 @@ typedef struct {
     int      udp_fd;
     stream_t st[IPF_MAX_STREAMS];
     int      nst, expect;
-    int64_t  t_phase, t_start, t_meas, t_end, t_progress;
+    int64_t  t_phase, t_start, t_meas, t_end;
+    int64_t  t_progress;         /* last data received from the client */
     bool     omitting;
     bool     stream_err;
     int64_t  t_station;          /* last check that the client is still associated */
@@ -319,17 +320,18 @@ const char *iperf3_state_name(iperf3_state_t s)
 
 static void test_cleanup(bool failed, const char *why)
 {
-    for (int i = 0; i < s_t.nst; i++) {
-        if (s_t.st[i].fd >= 0) close(s_t.st[i].fd);
-    }
-    if (s_t.udp_fd >= 0) close(s_t.udp_fd);
-    if (s_t.ctrl >= 0) close(s_t.ctrl);
+    /* count first: a client may query the API the moment it sees the close */
     if (failed && s_t.phase != PH_IDLE) {
         ESP_LOGW(TAG, "test with %s aborted: %s", s_t.peer, why ? why : "?");
         xSemaphoreTake(s_lock, portMAX_DELAY);
         s_status.tests_failed++;
         xSemaphoreGive(s_lock);
     }
+    for (int i = 0; i < s_t.nst; i++) {
+        if (s_t.st[i].fd >= 0) close(s_t.st[i].fd);
+    }
+    if (s_t.udp_fd >= 0) close(s_t.udp_fd);
+    if (s_t.ctrl >= 0) close(s_t.ctrl);
     memset(&s_t, 0, sizeof(s_t));
     s_t.ctrl = -1;
     s_t.udp_fd = -1;
@@ -416,7 +418,14 @@ static bool add_stream(int fd, const struct sockaddr_in *peer)
 static void start_test(void)
 {
     for (int i = 0; i < s_t.nst; i++) {
-        if (!s_t.st[i].udp && s_t.st[i].fd < 0) { test_cleanup(true, "data stream closed during setup"); return; }
+        stream_t *s = &s_t.st[i];
+        if (s->udp) continue;
+        char c;
+        int n = s->fd < 0 ? 0 : recv(s->fd, &c, 1, MSG_PEEK | MSG_DONTWAIT);
+        if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) {
+            test_cleanup(true, "data stream closed during setup");
+            return;
+        }
     }
     if (send_state(TEST_START) < 0 || send_state(TEST_RUNNING) < 0) {
         test_cleanup(true, "control write failed");
@@ -646,7 +655,7 @@ static bool tcp_send(stream_t *s, int64_t now)
     if (n > 0) {
         s->bytes += n;
         s->blocks++;
-        s_t.t_progress = now;
+        s_t.t_txprog = now;
         return false;
     }
     if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == ENOMEM)) return true;
@@ -746,7 +755,8 @@ static bool parse_client_results(cJSON *cj)
         if (!jnum(it, "jitter", true, &jit) || jit > 60 || !jnum(it, "errors", true, &err) ||
             !jnum(it, "packets", true, &pk) || !jnum(it, "omitted_errors", false, &oerr) ||
             !jnum(it, "omitted_packets", false, &opk) || !integral(err) || !integral(pk) ||
-            !integral(oerr) || !integral(opk) || err > pk || oerr > err || opk > pk) continue;   /* unusable */
+            !integral(oerr) || !integral(opk) || err > pk || oerr > err || opk > pk ||
+            err - oerr > pk - opk) return false;                 /* malformed or impossible statistics */
         if (s->sender) {                       /* client received: its loss/jitter */
             s->peer_valid = true;
             s->peer_jitter = jit;
@@ -778,6 +788,15 @@ static void finish_test(void)
     bool cok = cj && parse_client_results(cj);
     cJSON_Delete(cj);
     if (!cok) { test_cleanup(true, "bad client results"); return; }
+    /* packets the client sent after the last one we received were lost too: fold them into
+     * the per-stream counters so our protocol reply, API and LCD agree */
+    for (int i = 0; i < s_t.nst; i++) {
+        stream_t *s = &s_t.st[i];
+        if (s_t.udp && !s->sender && s->peer_sent_valid && s->peer_sent > s->packet_count) {
+            s->cnt_error += s->peer_sent - s->packet_count;
+            s->packet_count = s->peer_sent;
+        }
+    }
 
     iperf3_result_t r = { .valid = true, .udp = s_t.udp, .reverse = s_t.reverse, .bidir = s_t.bidir,
                           .streams = s_t.parallel, .secs = (float)secs };
@@ -798,15 +817,8 @@ static void finish_test(void)
         } else {
             r.rx_bytes += b;
             if (s_t.udp) {
-                uint64_t lost = sub0(s->cnt_error, s->omit_errors);
-                uint64_t seen = sub0(s->packet_count, s->omit_packets);    /* highest sequence */
-                uint64_t total = seen;
-                if (s->peer_sent_valid && s->peer_sent > s->packet_count) {
-                    lost += s->peer_sent - s->packet_count;                 /* lost after the last one we got */
-                    total = sub0(s->peer_sent, s->omit_packets);
-                }
-                r.rx_lost += lost;
-                r.rx_packets += total;
+                r.rx_lost += sub0(s->cnt_error, s->omit_errors);
+                r.rx_packets += sub0(s->packet_count, s->omit_packets);
                 rjit += s->jitter;
                 nrx++;
             }
@@ -946,15 +958,19 @@ static bool check_timeouts(int64_t now)
         if (now - s_t.t_start > limit) { test_cleanup(true, "test overran its duration"); return true; }
         /* progress = data received, or TCP data accepted by a live connection. A test where we only
          * send UDP has no such signal; the station check and control keepalive cover it. */
-        int64_t idle = IDLE_TIMEOUT_US;
-        if (s_t.rate) {                                 /* low -b rates legitimately pause longer */
-            int len = s_t.client_len > s_t.blksize ? s_t.client_len : s_t.blksize;
-            int64_t per_block = (int64_t)((double)len * 8e6 / s_t.rate);
-            if (3 * per_block > idle) idle = 3 * per_block;
+        /* each active direction must make progress; low -b rates legitimately pause longer
+         * (receive: the client's block size; transmit: our write size) */
+        bool rx = false, tx = false;
+        for (int i = 0; i < s_t.nst; i++) { if (s_t.st[i].sender) tx = true; else rx = true; }
+        int64_t idle_rx = IDLE_TIMEOUT_US, idle_tx = IDLE_TIMEOUT_US;
+        if (s_t.rate) {
+            int64_t brx = 3 * (int64_t)((double)s_t.client_len * 8e6 / s_t.rate);
+            int64_t btx = 3 * (int64_t)((double)s_t.blksize * 8e6 / s_t.rate);
+            if (brx > idle_rx) idle_rx = brx;
+            if (btx > idle_tx) idle_tx = btx;
         }
-        bool pure_udp_tx = s_t.udp && s_t.reverse && !s_t.bidir;
-        if (!pure_udp_tx && now - s_t.t_progress > idle) { test_cleanup(true, "no data moving"); return true; }
-        if (pure_udp_tx && now - s_t.t_txprog > idle) { test_cleanup(true, "unable to transmit"); return true; }
+        if (rx && now - s_t.t_progress > idle_rx) { test_cleanup(true, "no data received"); return true; }
+        if (tx && now - s_t.t_txprog > idle_tx) { test_cleanup(true, "unable to transmit"); return true; }
     }
     /* association check by MAC (resolved at setup); unknown -> rely on control keepalive */
     if (s_t.phase != PH_IDLE && s_t.have_mac && now - s_t.t_station > 1000000) {
@@ -1031,18 +1047,20 @@ static void iperf3_task(void *arg)
             sel_errors = 0;
         }
 
-        if (r > 0 && s_listen >= 0 && FD_ISSET(s_listen, &rfds)) handle_accept();
         if (r > 0 && s_t.ctrl >= 0 && FD_ISSET(s_t.ctrl, &rfds)) {
             handle_ctrl();
             if (s_t.phase == PH_IDLE) continue;            /* torn down or finished */
         }
+        /* existing streams first, so an EOF is seen before the final stream starts the test */
         if (s_t.phase != PH_IDLE) {
-            if (r > 0 && s_t.udp_fd >= 0 && FD_ISSET(s_t.udp_fd, &rfds)) udp_readable();
             for (int i = 0; i < s_t.nst; i++) {
                 stream_t *s = &s_t.st[i];
                 if (r > 0 && s->fd >= 0 && FD_ISSET(s->fd, &rfds)) tcp_readable(s);
             }
+            if (r > 0 && s_t.udp_fd >= 0 && FD_ISSET(s_t.udp_fd, &rfds)) udp_readable();
         }
+        if (s_t.phase == PH_CREATE && s_t.stream_err) { test_cleanup(true, "data stream closed during setup"); continue; }
+        if (r > 0 && s_listen >= 0 && FD_ISSET(s_listen, &rfds)) handle_accept();
 
         now = now_us();                 /* the test may have started during this iteration */
         if (s_t.phase == PH_RUN) {
@@ -1087,15 +1105,19 @@ void iperf3_configure(bool enable, uint16_t port)
 void iperf3_init(void)
 {
     s_lock = xSemaphoreCreateMutex();
-    /* data buffers in PSRAM when present; without PSRAM limit the stream count */
+    /* data buffers in internal RAM (every byte is copied through them, PSRAM is much
+     * slower for that); PSRAM only as fallback. Without PSRAM limit the stream count. */
     bool psram = heap_caps_get_total_size(MALLOC_CAP_SPIRAM) > 0;
-    s_rxbuf = psram ? heap_caps_malloc(IPF_BUF_SIZE, MALLOC_CAP_SPIRAM) : NULL;
-    s_txbuf = psram ? heap_caps_malloc(IPF_BUF_SIZE, MALLOC_CAP_SPIRAM) : NULL;
-    if (!s_rxbuf) s_rxbuf = heap_caps_malloc(IPF_BUF_SIZE, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-    if (!s_txbuf) s_txbuf = heap_caps_malloc(IPF_BUF_SIZE, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    s_rxbuf = heap_caps_malloc(IPF_BUF_SIZE, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    s_txbuf = heap_caps_malloc(IPF_BUF_SIZE, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (!s_rxbuf && psram) s_rxbuf = heap_caps_malloc(IPF_BUF_SIZE, MALLOC_CAP_SPIRAM);
+    if (!s_txbuf && psram) s_txbuf = heap_caps_malloc(IPF_BUF_SIZE, MALLOC_CAP_SPIRAM);
     if (!s_lock || !s_rxbuf || !s_txbuf) {      /* keep booting without iperf: the console must start */
         ESP_LOGE(TAG, "out of memory: iperf3 server disabled");
-        if (s_lock) s_status.state = IPF_OFF;
+        free(s_rxbuf);
+        free(s_txbuf);
+        s_rxbuf = s_txbuf = NULL;
+        if (s_lock) { vSemaphoreDelete(s_lock); s_lock = NULL; }
         return;
     }
     if (!psram) s_max_streams = MAX_STREAMS_NO_PSRAM;
@@ -1103,6 +1125,12 @@ void iperf3_init(void)
     memset(&s_t, 0, sizeof(s_t));
     s_t.ctrl = s_t.udp_fd = -1;
     s_status.state = IPF_OFF;
-    if (xTaskCreatePinnedToCore(iperf3_task, "iperf3", 8192, NULL, 5, NULL, 1) != pdPASS)
-        ESP_LOGE(TAG, "cannot start iperf3 task");
+    if (xTaskCreatePinnedToCore(iperf3_task, "iperf3", 8192, NULL, 5, NULL, 1) != pdPASS) {
+        ESP_LOGE(TAG, "cannot start iperf3 task: server disabled");
+        free(s_rxbuf);
+        free(s_txbuf);
+        s_rxbuf = s_txbuf = NULL;
+        vSemaphoreDelete(s_lock);
+        s_lock = NULL;
+    }
 }

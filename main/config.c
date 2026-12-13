@@ -106,7 +106,7 @@ static const param_t s_params[] = {
     { "ssid",       NULL,       P_STR,   OFF(ssid),       SZ(ssid),       1, 32, NULL,
       "Network name (1-32 chars, quote if it has spaces)" },
     { "psk",        "password", P_STR,   OFF(psk),        SZ(psk),        0, 64, NULL,
-      "Passphrase 8-63 chars or 64 hex; \"\" or none = open" },
+      "Passphrase 8-63 chars or 64 hex (ASCII); none = open" },
     { "auth",       NULL,       P_ENUM,  OFF(auth),       SZ(auth),       0, WB_AUTH_COUNT - 1, s_auth_names,
       "auto|open|wpa2|wpa3|wpa2wpa3|wpawpa2 (auto: open if no psk else wpa2)" },
     { "channel",    "ch",       P_U8,    OFF(channel),    SZ(channel),    1, 14, NULL,
@@ -208,7 +208,7 @@ int config_set(wb_config_t *c, const char *key, const char *val, char *err, size
                 snprintf(err, errlen, "empty psk: use 'none' for an open network (non-ASCII characters are not supported)");
                 return -1;
             }
-            if (!strcasecmp(v, "none") || !strcmp(v, "-")) v = "";
+            if (!strcasecmp(v, "none")) v = "";     /* the only way to clear it */
         }
         size_t len = strlen(v);
         if ((int)len < p->min || (int)len > p->max) {

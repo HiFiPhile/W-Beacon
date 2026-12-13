@@ -252,6 +252,7 @@ static void handle(const uint8_t *b, int n)
     uint32_t yi = 0;
     lease_t *l = NULL;
     bool bind = false, unbind = false;
+    lease_t prev = { 0 };                              /* restored if the ACK cannot be sent */
 
     switch (o.type) {
     case DHCPDISCOVER:
@@ -276,16 +277,22 @@ static void handle(const uint8_t *b, int n)
                 break;
             }
             l = find_mac(mac);
-            if (o.has_req && l && l->ip == o.req_ip && (l->state == L_OFFERED || l->state == L_BOUND)) bind = true;
-            else rtype = DHCPNAK;
+            if (o.has_req && l && l->ip == o.req_ip && (l->state == L_OFFERED || l->state == L_BOUND)) {
+                prev = *l;
+                bind = true;
+            } else {
+                rtype = DHCPNAK;
+            }
         } else {
-            /* INIT-REBOOT (option 50) or RENEWING/REBINDING (ciaddr) */
+            /* INIT-REBOOT (option 50, ciaddr 0) or RENEWING/REBINDING (ciaddr, no option 50) */
+            if (o.has_req == (ciaddr != 0)) break;     /* contradictory or empty: ignore */
             uint32_t want = o.has_req ? o.req_ip : ciaddr;
-            if (!want) break;
             if (!same_subnet(want, cfg.server)) { rtype = DHCPNAK; break; }   /* moved to our network */
             lease_t *cur = find_mac(mac);
             if (cur && cur->state == L_BOUND && cur->ip != want) { rtype = DHCPNAK; break; }  /* wrong address */
             if (available(want, mac)) {                 /* ours, or free: authoritative re-grant */
+                lease_t *old = find_mac(mac);
+                if (old && old->ip == want) prev = *old; else { prev = *rec(want); prev.state = L_FREE; }
                 l = take(want, mac);
                 bind = true;
             } else {
@@ -328,7 +335,14 @@ static void handle(const uint8_t *b, int n)
     xSemaphoreGive(s_lock);
 
     bool sent = rtype && reply(&cfg, b, &o, rtype, o.type == DHCPINFORM ? 0 : yi);
-    if (s_cb && bind && sent) s_cb(mac, yi, o.host);
+    if (bind && !sent) {                               /* not delivered: do not publish the binding */
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        lease_t *r = rec(yi);
+        if (r && cfg.server == s_server && !memcmp(r->mac, mac, 6)) *r = prev;
+        xSemaphoreGive(s_lock);
+        bind = false;
+    }
+    if (s_cb && bind) s_cb(mac, yi, o.host);
     if (s_cb && unbind) s_cb(mac, 0, "");
 }
 
@@ -345,6 +359,7 @@ static void wb_dhcps_task(void *arg)
 
 void wb_dhcps_configure(uint32_t server_ip, bool offer_router)
 {
+    if (!s_lock) return;                               /* server failed to start */
     xSemaphoreTake(s_lock, portMAX_DELAY);
     if (!same_subnet(server_ip, s_server)) {
         memset(s_leases, 0, sizeof(s_leases));          /* new subnet: old leases are meaningless */
@@ -367,6 +382,7 @@ void wb_dhcps_configure(uint32_t server_ip, bool offer_router)
 
 bool wb_dhcps_lookup(const uint8_t mac[6], uint32_t *ip)
 {
+    if (!s_lock) return false;
     xSemaphoreTake(s_lock, portMAX_DELAY);
     expire(now_us());
     lease_t *l = find_mac(mac);
@@ -383,7 +399,7 @@ esp_err_t wb_dhcps_start(wb_dhcps_lease_cb_t cb)
     if (!s_lock) return ESP_ERR_NO_MEM;
     /* bind synchronously so a failure reaches the caller */
     s_sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-    if (s_sock < 0) return ESP_FAIL;
+    if (s_sock < 0) { vSemaphoreDelete(s_lock); s_lock = NULL; return ESP_FAIL; }
     int one = 1;
     setsockopt(s_sock, SOL_SOCKET, SO_BROADCAST, &one, sizeof(one));
     setsockopt(s_sock, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
@@ -392,9 +408,17 @@ esp_err_t wb_dhcps_start(wb_dhcps_lease_cb_t cb)
         ESP_LOGE(TAG, "cannot bind UDP 67: %d", errno);
         close(s_sock);
         s_sock = -1;
+        vSemaphoreDelete(s_lock);
+        s_lock = NULL;
         return ESP_FAIL;
     }
-    if (xTaskCreate(wb_dhcps_task, "dhcps", 3072, NULL, 4, NULL) != pdPASS) return ESP_ERR_NO_MEM;
+    if (xTaskCreate(wb_dhcps_task, "dhcps", 3072, NULL, 4, NULL) != pdPASS) {
+        close(s_sock);
+        s_sock = -1;
+        vSemaphoreDelete(s_lock);
+        s_lock = NULL;
+        return ESP_ERR_NO_MEM;
+    }
     ESP_LOGI(TAG, "DHCP server running");
     return ESP_OK;
 }

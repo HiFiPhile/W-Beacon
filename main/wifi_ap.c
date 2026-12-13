@@ -346,11 +346,11 @@ int wifi_ap_get_events(wb_event_t *out, int max)
 bool wifi_ap_find_by_ip(uint32_t ip, wb_client_t *out)
 {
     wb_client_t list[WB_MAX_CLIENTS];
-    int n = wifi_ap_get_clients(list, WB_MAX_CLIENTS);
+    int n = wifi_ap_get_clients(list, WB_MAX_CLIENTS), hits = 0;
     for (int i = 0; i < n; i++) {
-        if (list[i].ip == ip) { *out = list[i]; return true; }
+        if (list[i].ip == ip) { *out = list[i]; hits++; }
     }
-    return false;
+    return hits == 1;                          /* ambiguous (stale lease vs. static IP): unknown */
 }
 
 int wifi_ap_is_associated(const uint8_t mac[6])

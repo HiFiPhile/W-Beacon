@@ -53,7 +53,13 @@ def check_ascii(text):
 
 
 class ConsoleError(Exception):
-    pass
+    def __init__(self, msg, output=""):
+        super().__init__(msg)
+        self.output = output      # everything received before the failure
+
+
+# exact line printed by the firmware right before esp_restart() on a board change
+REBOOT_ACK = re.compile(r"^(ok, board is .+: rebooting|rebooting|configuration erased, rebooting)$", re.M)
 
 
 def find_port():
@@ -82,7 +88,10 @@ class Console:
         buf = ""
         end = time.time() + timeout
         while time.time() < end:
-            data = self.s.read(4096)
+            try:
+                data = self.s.read(4096)
+            except serial.SerialException as e:          # USB device vanished (e.g. reboot)
+                raise ConsoleError(f"serial port lost: {e}", ANSI.sub("", buf))
             if data:
                 buf += dec.decode(data)
                 if "\x1b[6n" in buf:              # linenoise terminal probe
@@ -91,7 +100,8 @@ class Console:
                 clean = ANSI.sub("", buf)
                 if clean.rstrip().endswith(PROMPT):
                     return clean
-        raise ConsoleError(f"no prompt within {timeout:.0f}s; partial output: {ANSI.sub('', buf)[-200:]!r}")
+        raise ConsoleError(f"no prompt within {timeout:.0f}s; partial output: {ANSI.sub('', buf)[-200:]!r}",
+                           ANSI.sub("", buf))
 
     def _sync(self):
         for _ in range(3):
@@ -106,8 +116,9 @@ class Console:
                 continue
         raise ConsoleError("no console prompt (is the W-Beacon firmware running on this port?)")
 
-    def cmd(self, line, timeout=None, expect_ok=False):
-        """Run one command; returns (ok, text). expect_ok: success also needs an 'ok' line."""
+    def cmd(self, line, timeout=None, expect_ok=False, expect_output=False):
+        """Run one command; returns (ok, text). expect_ok: success needs an 'ok' line;
+        expect_output: success needs some output (read commands)."""
         check_ascii(line)
         if len(line.encode()) > MAX_LINE:
             raise ConsoleError(f"command too long for the console ({len(line.encode())} > {MAX_LINE} bytes); split it")
@@ -116,8 +127,9 @@ class Console:
         try:
             out = self._read_until_prompt(timeout or self.timeout)
         except ConsoleError as e:
-            if "rebooting" in str(e):            # board change: the device restarts before a prompt
-                return True, "ok, rebooting"
+            ack = REBOOT_ACK.search(e.output.replace("\r", ""))
+            if ack:                              # board change: the device restarts before a prompt
+                return True, ack.group(0)
             raise
         lines = out.replace("\r", "").split("\n")
         body = []
@@ -128,6 +140,8 @@ class Console:
             body.append(l)
         ok = not any(is_fail_line(l) for l in body)
         if expect_ok and not any(l.strip().startswith("ok") for l in body):
+            ok = False
+        if expect_output and not body:
             ok = False
         if not ok and any(l.strip().startswith("error:") for l in body):
             # firmware already explained: drop only the REPL's generic diagnostic lines
@@ -180,7 +194,7 @@ def main():
             print(out)
             return 0 if ok else 1
         if verb == "json":
-            ok, out = c.cmd("json " + (rest[0] if rest else "status"))
+            ok, out = c.cmd("json " + (rest[0] if rest else "status"), expect_output=True)
             line = next((l for l in out.split("\n") if l.lstrip().startswith(("{", "["))), None)
             if not ok or line is None:
                 print(out, file=sys.stderr)
@@ -204,7 +218,8 @@ def main():
             print("(staged; run 'apply' or pass --apply)")
             return 0
         line = " ".join([verb] + [quote(x) for x in rest])
-        ok, out = c.cmd(line, timeout=20, expect_ok=verb in ("apply", "save", "discard", "defaults", "kick"))
+        ok, out = c.cmd(line, timeout=20, expect_ok=verb in ("apply", "save", "discard", "defaults", "kick"),
+                        expect_output=verb in ("show", "status", "clients", "events", "version", "params"))
         print(out)
         return 0 if ok else 1
     except ConsoleError as e:

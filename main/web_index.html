@@ -60,7 +60,9 @@ async function tick(){
    h+=`<dl>${dl({Peer:i.peer,Test:i.proto.toUpperCase()+' '+i.mode+' ×'+i.streams,Elapsed:i.elapsed_s.toFixed(1)+' / '+i.duration_s+' s'})}</dl>`;
   }else{
    h+=`<dl>${dl({State:i.enabled?i.state:'disabled',Port:i.port,'Tests':i.tests_done+' ok, '+i.tests_failed+' failed'})}</dl>`;
-   h+=`<p class="mut">Run <code>iperf3 -c ${esc(a.ip)}${i.port!=5201?' -p '+i.port:''}</code> (add <code>-R</code> for download, <code>-u -b 20M</code> for UDP)</p>`;
+   const lp=i.listening_port;
+   h+=lp?`<p class="mut">Run <code>iperf3 -c ${esc(a.ip)}${lp!=5201?' -p '+lp:''}</code> (add <code>-R</code> for download, <code>-u -b 20M</code> for UDP)</p>`
+        :`<p class="bad">iperf3 server is not listening</p>`;
   }
   if(i.last){const l=i.last;h+=`<h2 style="margin-top:10px">Last test</h2><dl>${dl({Peer:l.peer,Test:l.proto.toUpperCase()+' '+l.mode+' ×'+l.streams+', '+l.secs+' s',
    'RX':l.rx_mbps.toFixed(2)+' Mbps','TX':l.tx_mbps.toFixed(2)+' Mbps',...(l.udp_rx?{'RX jitter / loss':l.udp_rx.jitter_ms.toFixed(3)+' ms / '+l.udp_rx.lost+'/'+l.udp_rx.packets}:{}),...(l.udp_tx?{'TX jitter / loss':l.udp_tx.jitter_ms.toFixed(3)+' ms / '+l.udp_tx.lost+'/'+l.udp_tx.packets+' (client)'}:{})})}</dl>`}
