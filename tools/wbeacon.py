@@ -154,6 +154,8 @@ class Console:
             ok = False
         if expect_output and not body:
             ok = False
+        if verb in ("reboot", "factory") and not REBOOT_ACKS[verb].search("\n".join(l.strip() for l in body)):
+            ok = False                           # these must print their exact acknowledgment
         if not ok and any(l.strip().startswith("error:") for l in body):
             # firmware already explained: drop only the REPL's generic diagnostic lines
             body = [l for l in body if l.strip().startswith("error:") or not is_fail_line(l)]
