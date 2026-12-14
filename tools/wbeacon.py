@@ -34,8 +34,8 @@ LOG_LINE = re.compile(r"^[IWEDV] \(\d+\) ")
 # whole-line diagnostics printed by the esp_console REPL itself
 FAIL_PREFIXES = ("Command returned non-zero error code", "Internal error:")
 FAIL_LINES = ("Unrecognized command",)
-MAX_LINE = 250            # firmware console buffer is 256 bytes
-MAX_ARGS = 30             # esp_console splits at most 32 argv entries (incl. command + NULL)
+MAX_LINE = 900            # firmware refuses lines from ~944 characters (1024-byte buffer)
+MAX_ARGS = 29             # settings per 'set' (esp_console: 32 argv entries incl. command + NULL)
 
 
 def is_fail_line(line):
@@ -58,8 +58,15 @@ class ConsoleError(Exception):
         self.output = output      # everything received before the failure
 
 
-# exact line printed by the firmware right before esp_restart() on a board change
-REBOOT_ACK = re.compile(r"^(ok, board is .+: rebooting|rebooting|configuration erased, rebooting)$", re.M)
+# exact lines the firmware prints right before esp_restart(), per command
+REBOOT_ACKS = {
+    "apply": re.compile(r"^ok, board is .+: rebooting$", re.M),
+    "save": re.compile(r"^ok, board is .+: rebooting$", re.M),
+    "reboot": re.compile(r"^rebooting$", re.M),
+    "factory": re.compile(r"^configuration erased, rebooting$", re.M),
+}
+EXPECT_OK = ("apply", "save", "discard", "defaults", "kick", "log", "set")
+EXPECT_OUTPUT = ("show", "status", "clients", "events", "version", "params", "json", "help")
 
 
 def find_port():
@@ -116,9 +123,12 @@ class Console:
                 continue
         raise ConsoleError("no console prompt (is the W-Beacon firmware running on this port?)")
 
-    def cmd(self, line, timeout=None, expect_ok=False, expect_output=False):
-        """Run one command; returns (ok, text). expect_ok: success needs an 'ok' line;
-        expect_output: success needs some output (read commands)."""
+    def cmd(self, line, timeout=None):
+        """Run one command; returns (ok, text). What counts as success depends on the verb:
+        state changes need an 'ok' line, reads need output, reboots need their exact ack."""
+        verb = line.split()[0] if line.split() else ""
+        expect_ok = verb in EXPECT_OK
+        expect_output = verb in EXPECT_OUTPUT
         check_ascii(line)
         if len(line.encode()) > MAX_LINE:
             raise ConsoleError(f"command too long for the console ({len(line.encode())} > {MAX_LINE} bytes); split it")
@@ -127,8 +137,9 @@ class Console:
         try:
             out = self._read_until_prompt(timeout or self.timeout)
         except ConsoleError as e:
-            ack = REBOOT_ACK.search(e.output.replace("\r", ""))
-            if ack:                              # board change: the device restarts before a prompt
+            rx = REBOOT_ACKS.get(verb)
+            ack = rx.search(e.output.replace("\r", "")) if rx else None
+            if ack:                              # the device restarts before printing a prompt
                 return True, ack.group(0)
             raise
         lines = out.replace("\r", "").split("\n")
@@ -190,11 +201,11 @@ def main():
     try:
         verb, rest = a.command[0], a.command[1:]
         if verb == "raw":
-            ok, out = c.cmd(" ".join(rest), timeout=15)
+            ok, out = c.cmd(" ".join(rest), timeout=20)
             print(out)
             return 0 if ok else 1
         if verb == "json":
-            ok, out = c.cmd("json " + (rest[0] if rest else "status"), expect_output=True)
+            ok, out = c.cmd("json " + (rest[0] if rest else "status"))
             line = next((l for l in out.split("\n") if l.lstrip().startswith(("{", "["))), None)
             if not ok or line is None:
                 print(out, file=sys.stderr)
@@ -207,19 +218,18 @@ def main():
             # one command: the firmware stages all values atomically or none
             if len(rest) > MAX_ARGS:
                 sys.exit(f"too many settings in one command (max {MAX_ARGS}); split them")
-            ok, out = c.cmd("set " + " ".join(quote(kv) for kv in rest), expect_ok=True)
+            ok, out = c.cmd("set " + " ".join(quote(kv) for kv in rest))
             print(out)
             if not ok:
                 return 1
             if a.apply:
-                ok, out = c.cmd("apply", timeout=20, expect_ok=True)
+                ok, out = c.cmd("apply", timeout=20)
                 print(out)
                 return 0 if ok else 1
             print("(staged; run 'apply' or pass --apply)")
             return 0
         line = " ".join([verb] + [quote(x) for x in rest])
-        ok, out = c.cmd(line, timeout=20, expect_ok=verb in ("apply", "save", "discard", "defaults", "kick"),
-                        expect_output=verb in ("show", "status", "clients", "events", "version", "params"))
+        ok, out = c.cmd(line, timeout=20)
         print(out)
         return 0 if ok else 1
     except ConsoleError as e:

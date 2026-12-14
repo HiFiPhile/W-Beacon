@@ -10,6 +10,11 @@
 #include "metrics.h"
 #include "ui.h"
 #include "esp_console.h"
+#include "sdkconfig.h"
+#if CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG
+#include "driver/usb_serial_jtag.h"
+#include "driver/usb_serial_jtag_vfs.h"
+#endif
 #include "esp_system.h"
 #include "esp_mac.h"
 #include "esp_log.h"
@@ -19,6 +24,8 @@
 
 #define TAG "console"
 #define CONSOLE_MAX_ARGS 32       /* esp_console default max_cmdline_args (argv entries incl. NULL) */
+#define CONSOLE_LINE_MAX 1024     /* line buffer; linenoise silently drops what does not fit */
+#define CONSOLE_LINE_SAFE (CONSOLE_LINE_MAX - 80)  /* margin for quotes removed by argv splitting */
 
 static void print_json(cJSON *j)
 {
@@ -95,10 +102,18 @@ static int cmd_set(int argc, char **argv)
         printf("usage: set <key> <value> | set key=value [key=value ...]\n");
         return 1;
     }
-    /* esp_console silently drops arguments beyond its limit: refuse a possibly truncated line */
+    /* esp_console silently drops arguments beyond its limit, and linenoise characters beyond its
+     * buffer: refuse a line that may have been cut, instead of staging a shorter valid prefix */
     if (argc >= CONSOLE_MAX_ARGS - 1) {
-        printf("error: too many arguments in one line (max %d); split into several 'set' commands\n",
-               CONSOLE_MAX_ARGS - 2);
+        printf("error: too many settings in one line (max %d); split into several 'set' commands\n",
+               CONSOLE_MAX_ARGS - 3);
+        return 1;
+    }
+    size_t len = 0;
+    for (int i = 0; i < argc; i++) len += strlen(argv[i]) + 1;
+    if (len >= CONSOLE_LINE_SAFE) {
+        printf("error: line too long (max about %d characters); split into several 'set' commands\n",
+               CONSOLE_LINE_SAFE);
         return 1;
     }
     char err[96];
@@ -269,7 +284,10 @@ static int cmd_status(int argc, char **argv)
     printf("Heap    : internal %lu free, %lu min, %lu largest; PSRAM %lu/%lu free\n", (unsigned long)s.heap_free,
            (unsigned long)s.heap_min, (unsigned long)s.heap_largest, (unsigned long)s.psram_free,
            (unsigned long)s.psram_total);
-    printf("iperf3  : %s port %u, %lu ok / %lu failed", iperf3_state_name(ip.state), g_cfg.iperf_port,
+    if (ip.state == IPF_OFF && g_cfg.iperf_en) printf("iperf3  : NOT LISTENING (port %u configured)", g_cfg.iperf_port);
+    else if (ip.state == IPF_OFF) printf("iperf3  : disabled");
+    else printf("iperf3  : %s on port %u", iperf3_state_name(ip.state), ip.port);
+    printf(", %lu ok / %lu failed",
            (unsigned long)ip.tests_done, (unsigned long)ip.tests_failed);
     if (ip.state == IPF_RUNNING) printf(", now rx %.2f tx %.2f Mbps (%s)", ip.rx_mbps, ip.tx_mbps, ip.peer);
     printf("\n");
@@ -384,7 +402,7 @@ void console_start(void)
     esp_console_repl_t *repl = NULL;
     esp_console_repl_config_t rc = ESP_CONSOLE_REPL_CONFIG_DEFAULT();
     rc.prompt = "wbeacon>";
-    rc.max_cmdline_length = 256;
+    rc.max_cmdline_length = CONSOLE_LINE_MAX;
     rc.task_stack_size = 6144;
 
     const esp_console_cmd_t cmds[] = {
@@ -406,6 +424,20 @@ void console_start(void)
         { .command = "reboot",   .help = "Restart the device", .func = cmd_reboot },
     };
     ESP_ERROR_CHECK(esp_console_new_repl_stdio(&rc, &repl));
+#if CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG
+    /* The REPL installs the USB-Serial/JTAG driver with a 256-byte RX ring buffer; a pasted line
+     * longer than that loses its tail (and the CR, merging it with the next line) while the
+     * console is still echoing. Reinstall it with room for a full console line. */
+    usb_serial_jtag_vfs_use_nonblocking();
+    usb_serial_jtag_driver_uninstall();
+    usb_serial_jtag_driver_config_t uj = USB_SERIAL_JTAG_DRIVER_CONFIG_DEFAULT();
+    uj.rx_buffer_size = 2 * CONSOLE_LINE_MAX;
+    if (usb_serial_jtag_driver_install(&uj) != ESP_OK) {
+        uj.rx_buffer_size = 256;                               /* fall back to the default */
+        ESP_ERROR_CHECK(usb_serial_jtag_driver_install(&uj));
+    }
+    usb_serial_jtag_vfs_use_driver();
+#endif
     esp_console_register_help_command();
     for (size_t i = 0; i < sizeof(cmds) / sizeof(cmds[0]); i++) ESP_ERROR_CHECK(esp_console_cmd_register(&cmds[i]));
     ESP_ERROR_CHECK(esp_console_start_repl(repl));

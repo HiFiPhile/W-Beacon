@@ -107,6 +107,7 @@ typedef struct {
     bool     udp, reverse, bidir, udp64, server_output;
     int      parallel, duration, omit, blksize;
     int      client_len;         /* block size the client negotiated (its pacing unit) */
+    int      client_burst;       /* blocks the client sends back-to-back per pacing interval (-b rate/N) */
     uint64_t rate;
     int      udp_fd;
     stream_t st[IPF_MAX_STREAMS];
@@ -380,6 +381,8 @@ static bool parse_params(cJSON *j, int *ierr)
     s_t.client_len = s_t.blksize ? s_t.blksize : (s_t.udp ? 1460 : 128 * 1024);
     if (!jint(j, "bandwidth", 0, 0, 1e12, &d)) return false;
     s_t.rate = (uint64_t)d;
+    if (!jint(j, "burst", 1, 0, 1000, &d)) return false;      /* honoured by the client; we do not burst */
+    s_t.client_burst = d < 1 ? 1 : (int)d;
     if (!jint(j, "num", 0, 0, 1e18, &d) || !jint(j, "blockcount", 0, 0, 1e18, &d)) return false;
     /* -n / -k are honoured by the client, which sends TEST_END (as upstream) */
 
@@ -751,12 +754,18 @@ static bool parse_client_results(cJSON *cj)
         if (k < 0 || seen[k]) return false;                     /* unknown or duplicate id */
         seen[k] = true;
         stream_t *s = &s_t.st[k];
+        /* fields upstream iperf3 requires of every stream; the omitted counters come as a pair */
+        double bytes;
+        bool has_oe = cJSON_GetObjectItem(it, "omitted_errors") != NULL;
+        bool has_op = cJSON_GetObjectItem(it, "omitted_packets") != NULL;
+        if (!jnum(it, "bytes", true, &bytes) || !cJSON_IsNumber(cJSON_GetObjectItem(it, "retransmits")) ||
+            !jnum(it, "jitter", true, &jit) || jit > 60 || !jnum(it, "errors", true, &err) ||
+            !jnum(it, "packets", true, &pk) || has_oe != has_op ||
+            !jnum(it, "omitted_errors", false, &oerr) || !jnum(it, "omitted_packets", false, &opk) ||
+            !integral(err) || !integral(pk) || !integral(oerr) || !integral(opk) ||
+            err > pk || oerr > opk || opk > pk || oerr > err || err - oerr > pk - opk)
+            return false;                                        /* malformed or impossible statistics */
         if (!s_t.udp) continue;
-        if (!jnum(it, "jitter", true, &jit) || jit > 60 || !jnum(it, "errors", true, &err) ||
-            !jnum(it, "packets", true, &pk) || !jnum(it, "omitted_errors", false, &oerr) ||
-            !jnum(it, "omitted_packets", false, &opk) || !integral(err) || !integral(pk) ||
-            !integral(oerr) || !integral(opk) || err > pk || oerr > err || opk > pk ||
-            err - oerr > pk - opk) return false;                 /* malformed or impossible statistics */
         if (s->sender) {                       /* client received: its loss/jitter */
             s->peer_valid = true;
             s->peer_jitter = jit;
@@ -964,7 +973,8 @@ static bool check_timeouts(int64_t now)
         for (int i = 0; i < s_t.nst; i++) { if (s_t.st[i].sender) tx = true; else rx = true; }
         int64_t idle_rx = IDLE_TIMEOUT_US, idle_tx = IDLE_TIMEOUT_US;
         if (s_t.rate) {
-            int64_t brx = 3 * (int64_t)((double)s_t.client_len * 8e6 / s_t.rate);
+            /* a bursting client sends N blocks at once, then is legitimately idle for N block times */
+            int64_t brx = 3 * (int64_t)((double)s_t.client_len * s_t.client_burst * 8e6 / s_t.rate);
             int64_t btx = 3 * (int64_t)((double)s_t.blksize * 8e6 / s_t.rate);
             if (brx > idle_rx) idle_rx = brx;
             if (btx > idle_tx) idle_tx = btx;

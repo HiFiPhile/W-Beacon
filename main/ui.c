@@ -101,7 +101,7 @@ static void draw_main(void)
         fb_textf(0, ROW(4), C_GREY, C_BLACK, 1, "iperf last %.1f Mbps",
                  ip.last.rx_mbps > ip.last.tx_mbps ? ip.last.rx_mbps : ip.last.tx_mbps);
     } else {
-        fb_textf(0, ROW(4), C_GREY, C_BLACK, 1, "iperf3 :%u %s", s_cfg.iperf_port, iperf3_state_name(ip.state));
+        fb_textf(0, ROW(4), C_GREY, C_BLACK, 1, "iperf3 :%u %s", ip.port, iperf3_state_name(ip.state));
     }
     fmt_uptime(sys.uptime_s, buf, sizeof(buf));
     fb_textf(0, ROW(5), C_GREY, C_BLACK, 1, "UP %s %2.0fC %2.0f%%", buf, sys.temp_c, (sys.cpu[0] + sys.cpu[1]) / 2);
@@ -145,7 +145,8 @@ static void draw_iperf(void)
     iperf3_status_t st;
     iperf3_get_status(&st);
     char right[12];
-    snprintf(right, sizeof(right), ":%u", s_cfg.iperf_port);
+    if (st.state != IPF_OFF) snprintf(right, sizeof(right), ":%u", st.port);
+    else right[0] = 0;
     header("iperf3", st.state == IPF_RUNNING ? C_MAGENTA : C_DGREY, right);
 
     if (st.state == IPF_RUNNING || st.state == IPF_SETUP || st.state == IPF_RESULTS) {
@@ -170,8 +171,13 @@ static void draw_iperf(void)
         return;
     }
     if (st.state == IPF_OFF) {
-        fb_text(0, ROW(0), "Server disabled", C_GREY, C_BLACK, 1);
-        fb_text(0, ROW(1), "set iperf 1 + apply", C_GREY, C_BLACK, 1);
+        if (s_cfg.iperf_en) {
+            fb_text(0, ROW(0), "Server NOT listening", C_RED, C_BLACK, 1);
+            fb_textf(0, ROW(1), C_GREY, C_BLACK, 1, "port %u unavailable", s_cfg.iperf_port);
+        } else {
+            fb_text(0, ROW(0), "Server disabled", C_GREY, C_BLACK, 1);
+            fb_text(0, ROW(1), "set iperf 1 + apply", C_GREY, C_BLACK, 1);
+        }
     } else if (st.last.valid) {
         const iperf3_result_t *l = &st.last;
         fb_textf(0, ROW(0), C_GREY, C_BLACK, 1, "Last %s %s x%d %.0fs", l->udp ? "UDP" : "TCP",

@@ -59,7 +59,7 @@ async function tick(){
    h+=`<div class="big">${i.rx_mbps.toFixed(1)} <span class="mut">rx</span> · ${i.tx_mbps.toFixed(1)} <span class="mut">tx</span> Mbps</div>`;
    h+=`<dl>${dl({Peer:i.peer,Test:i.proto.toUpperCase()+' '+i.mode+' ×'+i.streams,Elapsed:i.elapsed_s.toFixed(1)+' / '+i.duration_s+' s'})}</dl>`;
   }else{
-   h+=`<dl>${dl({State:i.enabled?i.state:'disabled',Port:i.port,'Tests':i.tests_done+' ok, '+i.tests_failed+' failed'})}</dl>`;
+   h+=`<dl>${dl({State:i.enabled?(i.listening_port?i.state:'not listening'):'disabled',Port:i.listening_port??('('+i.port+' configured)'),'Tests':i.tests_done+' ok, '+i.tests_failed+' failed'})}</dl>`;
    const lp=i.listening_port;
    h+=lp?`<p class="mut">Run <code>iperf3 -c ${esc(a.ip)}${lp!=5201?' -p '+lp:''}</code> (add <code>-R</code> for download, <code>-u -b 20M</code> for UDP)</p>`
         :`<p class="bad">iperf3 server is not listening</p>`;

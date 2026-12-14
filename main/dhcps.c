@@ -271,7 +271,8 @@ static void handle(const uint8_t *b, int n)
 
     case DHCPREQUEST:
         if (o.has_sid) {
-            /* SELECTING: must match the offer we made */
+            /* SELECTING: must match the offer we made; ciaddr must be 0 and option 50 present */
+            if (ciaddr || !o.has_req) break;
             if (o.sid != cfg.server) {                  /* client chose another server */
                 if ((l = find_mac(mac)) && l->state == L_OFFERED) l->state = L_FREE;
                 break;

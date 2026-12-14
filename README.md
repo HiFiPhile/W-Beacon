@@ -5,7 +5,7 @@ Firmware that turns an ESP32-S3 USB dongle into a configurable 2.4 GHz test acce
 * **Boards**: LilyGO **T-Dongle-S3** and **Pocket-Dongle-S3** (ESP32-S3 0.96" LCD). One binary for both; the board is selected at runtime.
 * **USB configuration**: SSID, PSK (or open), auth mode, channel, TX power, bandwidth, PHY mode, hidden SSID, max clients, beacon interval, DTIM, country, AP IP and more. Changes are staged, applied live and saved to flash.
 * **Metrics for connected devices**: an HTTP dashboard and JSON endpoints list every client (MAC, IP, hostname, RSSI, PHY, connected time), a connect/disconnect log with reason codes, and the beacon's own AP, CPU, temperature, heap and iperf state. `/metrics` exports the main gauges in Prometheus format.
-* **iperf3 server** (port 5201): TCP and UDP; normal, `-R` reverse and `--bidir` modes; up to 8 data streams in total (`-P 8`, or `--bidir -P 4`); `-b`, `-t`, `-n`, `-k`, `-O`, `--get-server-output`, `--udp-counters-64bit`. UDP block size up to 1472 bytes; iperf3's `-b rate/burst` burst count is ignored. As in upstream iperf3, the client ends `-n`/`-k` tests. A test is dropped when no data moves for 10 s (longer at very low `-b` rates), when the client leaves the AP, or when the control connection's keepalive fails (about 20 s). Without PSRAM the stream limit is 4.
+* **iperf3 server** (port 5201): TCP and UDP; normal, `-R` reverse and `--bidir` modes; up to 8 data streams in total (`-P 8`, or `--bidir -P 4`); `-b`, `-t`, `-n`, `-k`, `-O`, `--get-server-output`, `--udp-counters-64bit`. UDP block size up to 1472 bytes; the server does not burst its own transmissions (`-b rate/burst`); a bursting client is allowed for in the inactivity timeout. As in upstream iperf3, the client ends `-n`/`-k` tests. A test is dropped when no data moves for 10 s (longer at very low `-b` rates), when the client leaves the AP, or when the control connection's keepalive fails (about 20 s). Without PSRAM the stream limit is 4.
 * **LCD**: 4 pages (overview / clients / iperf / system). The display switches to the iperf page automatically while a test runs; the last-result view shows UDP loss/jitter for one-direction tests and throughput only for `--bidir`.
 
 ## Build & flash
@@ -87,7 +87,7 @@ Defaults: SSID `W-Beacon-XXXX` (last bytes of the MAC), PSK `wbeacon123`, WPA2, 
 
 ### Host script
 
-`tools/wbeacon.py` (needs `pip install pyserial`) automates the console. It exits non-zero when the firmware reports an error, doesn't answer, or a `set`/`apply` gets no `ok`; commands over 250 bytes (the firmware's line buffer is 256) and non-ASCII characters are refused instead of being truncated or stripped. The firmware console accepts printable ASCII only, so SSIDs and PSKs must be ASCII:
+`tools/wbeacon.py` (needs `pip install pyserial`) automates the console. It exits non-zero when the firmware reports an error, doesn't answer, or a state change gets no `ok`. Commands over 900 bytes, more than 29 settings per `set`, and non-ASCII characters are refused instead of being truncated or stripped. The firmware console accepts printable ASCII only, so SSIDs and PSKs must be ASCII; it refuses a `set` line of about 944+ characters or 30+ settings, because its 1024-byte line buffer could have cut it:
 
 ```
 python tools/wbeacon.py --list
